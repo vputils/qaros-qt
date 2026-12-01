@@ -558,6 +558,36 @@ TEST_F(BackendTest, PlacementsAskedWhileTheWorkerIsBusyCoalesceToTheLastOne)
   EXPECT_FLOAT_EQ(panel.size.width_meters, 6.0f);
 }
 
+TEST_F(BackendTest, PoseOnlyPlacementsMakeNoResizeAndANewSizeMakesOne)
+{
+  auto sender = ready_sender();
+  ASSERT_TRUE(sender != nullptr);
+  const int sizes_before = fake.count("gui_panels_change_size");
+  const int poses_before = fake.count("gui_panels_update_pose");
+
+  // Five steps of a motion: the pose changes, the size is the one the panel was made with.
+  seam::PanelPlacement placement = make_desc().placement;
+  for (int step = 1; step <= 5; ++step) {
+    placement.pose.position.x = 0.1f * static_cast<float>(step);
+    ASSERT_TRUE(sender->set_placement(placement));
+    ASSERT_TRUE(
+      wait_until([&] {return fake.count("gui_panels_update_pose") == poses_before + step;}));
+  }
+  EXPECT_EQ(fake.count("gui_panels_change_size"), sizes_before) << "a move resizes nothing";
+  EXPECT_FLOAT_EQ(fake.panel(make_desc().common_name).pose.position.x, 0.5f);
+
+  placement.size = {2.0f, 1.0f, 1.0f};
+  ASSERT_TRUE(sender->set_placement(placement));
+  ASSERT_TRUE(wait_until([&] {return fake.count("gui_panels_update_pose") == poses_before + 6;}));
+  EXPECT_EQ(fake.count("gui_panels_change_size"), sizes_before + 1);
+  EXPECT_FLOAT_EQ(fake.panel(make_desc().common_name).size.width_meters, 2.0f);
+
+  placement.pose.position.x = 0.9f;
+  ASSERT_TRUE(sender->set_placement(placement));
+  ASSERT_TRUE(wait_until([&] {return fake.count("gui_panels_update_pose") == poses_before + 7;}));
+  EXPECT_EQ(fake.count("gui_panels_change_size"), sizes_before + 1)
+    << "the size applied last is the one compared";
+}
 TEST_F(BackendTest, TheStateOfThePanelFollowsTheCallerAndTheOutcomeComesBack)
 {
   auto sender = ready_sender();

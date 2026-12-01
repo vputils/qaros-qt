@@ -35,7 +35,9 @@ endif()
 
 add_library(qar_qt_streaming STATIC
   src/capture_gate.cpp
+  src/dialog_shuffle.cpp
   src/panel_close_mode.cpp
+  src/pose_motion.cpp
   src/panel_resize_mode.cpp
   src/offscreen_panel.cpp
   src/offscreen_popup_guard.cpp

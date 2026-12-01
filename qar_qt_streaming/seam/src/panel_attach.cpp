@@ -23,7 +23,7 @@ contains_peer(const std::vector<PeerId> & list, const PeerId & id)
 }  // namespace
 
 PanelAttachDecision
-decide_panel_attach(const PanelProbe & probe, unsigned retries_done)
+decide_panel_attach(const PanelProbe & probe, unsigned retries_done, bool wanted_hidden)
 {
   PanelAttachDecision decision;
   if (!probe.found) {
@@ -49,7 +49,9 @@ decide_panel_attach(const PanelProbe & probe, unsigned retries_done)
     }
     return decision;
   }
-  if (!probe.content_differs && !probe.size_differs && probe.state == PanelState::Visible) {
+  const bool visible = probe.state == PanelState::Visible;
+  const bool in_wanted_state = wanted_hidden ? !visible : visible;
+  if (!probe.content_differs && !probe.size_differs && in_wanted_state) {
     decision.kind = PanelAttachKind::Created;
     return decision;
   }
@@ -57,9 +59,10 @@ decide_panel_attach(const PanelProbe & probe, unsigned retries_done)
   decision.kind = PanelAttachKind::Reattached;
   decision.swap_content = probe.content_differs;
   decision.change_size = probe.size_differs;
-  decision.show = probe.state == PanelState::Hidden ||
-    probe.state == PanelState::Minimized;
-  decision.hide_before_swap = decision.swap_content && probe.state == PanelState::Visible;
+  decision.show = !wanted_hidden && (probe.state == PanelState::Hidden ||
+    probe.state == PanelState::Minimized);
+  decision.hide = wanted_hidden && visible;
+  decision.hide_before_swap = !wanted_hidden && decision.swap_content && visible;
   return decision;
 }
 

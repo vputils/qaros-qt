@@ -50,6 +50,8 @@ add_executable(qar_qt_streaming_tests
   stream_timing_tests.cpp
   fractional_dpr_tests.cpp
   panel_scale_tests.cpp
+  dialog_shuffle_tests.cpp
+  dialog_shuffle_manager_tests.cpp
 )
 
 target_link_libraries(qar_qt_streaming_tests PRIVATE

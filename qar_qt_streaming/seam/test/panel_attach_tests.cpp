@@ -76,6 +76,68 @@ TEST(PanelAttach, AHiddenPanelOfAnEarlierSessionIsReattachedAndShown)
   EXPECT_FALSE(resized.hide_before_swap);
 }
 
+TEST(PanelAttach, AVisiblePanelThatIsWantedHiddenIsHiddenAndNeverShown)
+{
+  const PanelAttachDecision same =
+    decide_panel_attach(found_probe(PanelState::Visible, false, false), 0, true);
+  EXPECT_EQ(same.kind, PanelAttachKind::Reattached);
+  EXPECT_TRUE(same.hide);
+  EXPECT_FALSE(same.show);
+  EXPECT_FALSE(same.swap_content);
+  EXPECT_FALSE(same.hide_before_swap);
+
+  // A new page on a visible panel: the hide covers it, and nothing shows the panel again.
+  const PanelAttachDecision swapped =
+    decide_panel_attach(found_probe(PanelState::Visible, true, true), 0, true);
+  EXPECT_EQ(swapped.kind, PanelAttachKind::Reattached);
+  EXPECT_TRUE(swapped.hide);
+  EXPECT_TRUE(swapped.swap_content);
+  EXPECT_TRUE(swapped.change_size);
+  EXPECT_FALSE(swapped.hide_before_swap);
+  EXPECT_FALSE(swapped.show);
+}
+
+TEST(PanelAttach, AHiddenOrMinimizedPanelThatIsWantedHiddenStaysAsItIs)
+{
+  for (const PanelState state :
+    {PanelState::Hidden, PanelState::Minimized})
+  {
+    const PanelAttachDecision same =
+      decide_panel_attach(found_probe(state, false, false), 0, true);
+    EXPECT_EQ(same.kind, PanelAttachKind::Created) << panel_state_name(state);
+    EXPECT_FALSE(same.show);
+    EXPECT_FALSE(same.hide);
+
+    const PanelAttachDecision changed =
+      decide_panel_attach(found_probe(state, true, true), 0, true);
+    EXPECT_EQ(changed.kind, PanelAttachKind::Reattached) << panel_state_name(state);
+    EXPECT_TRUE(changed.swap_content);
+    EXPECT_TRUE(changed.change_size);
+    EXPECT_FALSE(changed.show) << "a panel that is wanted hidden is never shown";
+    EXPECT_FALSE(changed.hide);
+  }
+}
+
+TEST(PanelAttach, WantedHiddenChangesNeitherTheRetriesNorTheDefault)
+{
+  PanelProbe web = found_probe(PanelState::Visible, true, false);
+  web.content_mismatch = true;
+  EXPECT_EQ(decide_panel_attach(web, 0, true).retry_suffix, "-v2");
+  EXPECT_EQ(decide_panel_attach(web, 1, true).kind, PanelAttachKind::Refused);
+  const PanelProbe closed = found_probe(PanelState::Closed, true, false);
+  EXPECT_EQ(decide_panel_attach(closed, 2, true).retry_suffix, "-r3");
+
+  PanelProbe not_listed;
+  EXPECT_EQ(decide_panel_attach(not_listed, 0, true).kind, PanelAttachKind::Created);
+
+  // Without the parameter the decision is the one of a panel that is wanted shown.
+  const PanelProbe visible_probe = found_probe(PanelState::Visible, true, false);
+  const PanelAttachDecision implicit = decide_panel_attach(visible_probe, 0);
+  const PanelAttachDecision explicit_false = decide_panel_attach(visible_probe, 0, false);
+  EXPECT_EQ(implicit.kind, explicit_false.kind);
+  EXPECT_EQ(implicit.hide_before_swap, explicit_false.hide_before_swap);
+  EXPECT_FALSE(implicit.hide);
+}
 TEST(PanelAttach, APanelOfTheOtherContentTypeIsRetriedOnceWithV2ThenRefused)
 {
   PanelProbe web = found_probe(PanelState::Visible, true, false);

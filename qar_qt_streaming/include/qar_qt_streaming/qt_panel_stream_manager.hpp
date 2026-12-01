@@ -5,12 +5,14 @@
 #define QAR_QT_STREAMING__QT_PANEL_STREAM_MANAGER_HPP_
 
 #include "qar_qt_streaming/clock.hpp"
+#include "qar_qt_streaming/dialog_shuffle.hpp"
 #include "qar_qt_streaming/panel_close_mode.hpp"
 #include "qar_qt_streaming/panel_resize_mode.hpp"
 #include "qar_qt_streaming/panel_hit_test.hpp"
 #include "qar_qt_streaming/seam/common_name.hpp"
 #include "qar_qt_streaming/seam/pointer_input.hpp"
 #include "qar_qt_streaming/panel_pointer_state.hpp"
+#include "qar_qt_streaming/pose_motion.hpp"
 #include "qar_qt_streaming/seam/panel_types.hpp"
 #include "qar_qt_streaming/seam/panel_sender.hpp"
 #include "qar_qt_streaming/qt_panel_stream.hpp"
@@ -19,7 +21,9 @@
 #include <QRect>
 #include <QSize>
 
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -66,6 +70,18 @@ class IQarPanelInputSink
 public:
   virtual ~IQarPanelInputSink() = default;
   virtual void on_panel_pointer(const PanelPointerEvent & event) = 0;
+};
+
+/// @brief Where the panel of a dialog stands relative to the panel that opened it.
+enum class DialogPlacement : std::uint8_t
+{
+  /// Beside the owner, one QtPanelStreamingConfig::dialog_panel_offset_m step along room X for each
+  /// dialog the owner has. The panels never move after they are made.
+  Beside = 0,
+  /// In front of the owner, at the pose the owner had: the owner and the windows behind the dialog
+  /// are pushed back along the owner's back normal and come forward when the dialog closes (see
+  /// dialog_shuffle.hpp, QtPanelStreamingConfig::shuffle and QtPanelStreamingConfig::motion).
+  InFront
 };
 
 /// @brief Construction inputs for the manager.
@@ -126,6 +142,23 @@ struct QtPanelStreamingConfig
   /// A dialog panel is therefore placed at its owner's pose, stepped sideways so the
   /// two do not overlap, by the same rule and 0.5 m the host uses for several panels.
   double dialog_panel_offset_m = 0.5;
+
+  /// @brief Where a dialog panel stands relative to its owner: @ref DialogPlacement::Beside (the
+  /// default; @ref dialog_panel_offset_m applies) or @ref DialogPlacement::InFront (@ref shuffle
+  /// and @ref motion apply).
+  ///
+  /// With InFront the panel of a dialog is not made when its fit ends but when the windows behind
+  /// it have finished their move back, so the two never cut through each other. A dialog that is
+  /// dismissed meanwhile gets no panel, and the windows come forward again. Every move is a
+  /// placement queued like any other (QtPanelStream::set_pose), made from tick().
+  DialogPlacement dialog_placement = DialogPlacement::Beside;
+
+  /// @brief The distances of the stack of windows of an owner (DialogPlacement::InFront).
+  ShuffleParams shuffle{};
+
+  /// @brief How the windows of a stack move (DialogPlacement::InFront): in five steps over a
+  /// quarter of a second, or in one update.
+  MotionMode motion = MotionMode::Animated;
 
   /// @brief How much taller than it is a dialog is made on the desktop when it is promoted to a
   /// panel of its own: its height is multiplied by this, its width is left alone. 1.0, the
@@ -277,7 +310,9 @@ struct QtPanelStreamingConfig
 ///    operator its top half with the buttons off the edge;
 ///  * **placed beside its owner**, one
 ///    @ref QtPanelStreamingConfig::dialog_panel_offset_m step in room X per
-///    dialog that owner already has, so the two do not overlap;
+///    dialog that owner already has, so the two do not overlap (with
+///    @ref DialogPlacement::InFront it is placed where its owner stood, and the owner and the
+///    windows behind it are moved back instead);
 ///  * **retired** as soon as the dialog hides, closes or is destroyed - or its
 ///    owner stops streaming. Retiring runs @ref close_panel, so in the default
 ///    Destroy mode the video sender, the QarOS panel and its click/hover
@@ -557,12 +592,71 @@ public:
   /// is added uses this height. 0 when the widget has no size yet.
   float ar_panel_height_m(const QWidget & widget, const PanelStreamOptions & options) const;
 
+  /// @brief One window of a stack that got a new place (DialogPlacement::InFront).
+  struct ShuffleEvent
+  {
+    std::string owner_key;   ///< The root owner of the stack.
+    std::string window_key;  ///< The panel that moves: the owner itself or one of its dialogs.
+    int level = 0;           ///< 0 in front; one more for each window opened after it, at most 3.
+    seam::Pose from;         ///< Where the panel was.
+    seam::Pose to;           ///< Where it stands when the move ends.
+    double sign = 1.0;       ///< ShuffleParams::back_sign in force.
+    /// The physical height in metres of the window that moves (0 when it is not known).
+    double height_m = 0.0;
+    /// The top edge (y of the top-centre pose) and the height in metres of the window directly in
+    /// front of the one that moves, at the place it stands or will stand. NaN for both when no
+    /// window is in front of it (a front window), or when the window in front has no panel yet and
+    /// no known height.
+    double front_top_y = std::numeric_limits<double>::quiet_NaN();
+    double front_height_m = std::numeric_limits<double>::quiet_NaN();
+  };
+
+  /// @brief Called, on the GUI thread from tick(), for every window whose place changes: a window
+  /// that is pushed back, one that comes forward, and a dialog when its panel is made (from the
+  /// owner's pose to its place). It must not block, make no QarOS call and not call back into
+  /// the manager. A host logs from it.
+  using ShuffleReporter = std::function<void(const ShuffleEvent & event)>;
+  void set_shuffle_reporter(ShuffleReporter reporter) { shuffle_reporter_ = std::move(reporter); }
+
+  /// @brief Where the viewer stands: the position nearest to @p around that a stack is pushed away
+  /// from. Called on the GUI thread when a stack is made (the first dialog of an owner). It must
+  /// not block and make no QarOS call. false = no viewer is known; the direction is then
+  /// ShuffleParams::back_sign.
+  using ViewerProvider = std::function<bool(const seam::Vector3 & around, seam::Vector3 & viewer)>;
+  void set_viewer_provider(ViewerProvider provider) { viewer_provider_ = std::move(provider); }
+
+  /// @brief One move of a stack window that ended.
+  struct MotionEvent
+  {
+    std::string key;  ///< The panel that moved.
+    int steps = 0;    ///< The updates that were handed out.
+    double ms = 0.0;  ///< From the start of the move to its last update.
+    MotionMode mode = MotionMode::Step;
+  };
+
+  /// @brief Called when a move ends (its last update was handed out); same rules as the shuffle
+  /// reporter.
+  using MotionReporter = std::function<void(const MotionEvent & event)>;
+  void set_motion_reporter(MotionReporter reporter) { motion_reporter_ = std::move(reporter); }
+
+  /// @brief The pose the stream of @p key has now (the last one handed to the placement).
+  /// @return false when there is no such stream.
+  bool panel_pose(const std::string & key, seam::Pose & out) const;
+
+  /// @brief Is a window of a stack on its way: a move with updates left, or a dialog that waits
+  /// for the windows behind it? Always false in DialogPlacement::Beside.
+  bool shuffle_in_progress() const;
+
   /// @brief What the host does to the pose of a dialog's panel, given its top-centre pose and
   /// its physical height in metres (as this library computes it: ar_panel_height_m(), the height
   /// of the video of the dialog). Every pose the dialog sweep works out -
   /// for a new dialog panel and for a revived one - goes through it before the panel takes it;
-  /// the owner's pose stepped sideways is the argument. An empty function leaves the poses as
-  /// they are (the default).
+  /// the owner's pose stepped sideways is the argument. With DialogPlacement::InFront it is also
+  /// asked, before the panel exists, for a dialog that waits for the windows behind it (with the
+  /// height its panel will have, and the pose its stack place gives it), so that the windows
+  /// behind move once to their final places; it must give the same answer for the same
+  /// arguments and may be called more than once per dialog. An empty function leaves the poses
+  /// as they are (the default).
   using DialogPoseAdjuster =
     std::function<seam::Pose(const seam::Pose & top_centre, float height_m)>;
   void set_dialog_pose_adjuster(DialogPoseAdjuster adjuster)
@@ -582,7 +676,9 @@ public:
   /// @brief What the host says about the scale of the panel of a dialog, given the key of the
   /// panel that opened it and the dialog itself (already fitted, when a size adjuster is
   /// installed). Called on the GUI thread from tick(), each time the sweep gives a dialog a panel,
-  /// before the pose adjuster and the panel; it must not block, make no QarOS call and not call
+  /// before the pose adjuster and the panel, and with DialogPlacement::InFront also each time the
+  /// stack of a dialog that waits for its panel is worked out (to know its height beforehand), so
+  /// more than once per dialog; it must not block, make no QarOS call and not call
   /// back into the manager except for the const query ar_panel_height_m(). An answer replaces the
   /// scale that a new panel takes from its owner; no answer (an empty optional, or numbers
   /// outside the limits of scale_within_limits()) leaves the owner's scale in place, which is
@@ -910,10 +1006,75 @@ private:
 
   /// The stream of a dialog whose size is final: the options it inherits from its owner, the
   /// pose beside it, add_panel and the bookkeeping. False (after saying why) when the panel was
-  /// refused.
+  /// refused. In DialogPlacement::InFront the dialog joins the stack of its owner instead and its
+  /// panel is made by @ref advance_shuffle once the windows behind it have moved back; true then
+  /// means the dialog was taken in.
   bool add_dialog_stream(
     const std::string & owner_key, QWidget * dialog, const std::string & key,
     const std::string & name);
+
+  /// The options a dialog's panel takes when it is made: the owner's, with the dialog's identity,
+  /// the dialog-panel height rule and the scale the host's provider gives it (or that of its slot,
+  /// when the slot of @p key is shown again). The pose in it is the owner's. @p wanted, when not
+  /// null, receives the scale the provider asked for. The panel's physical height follows from
+  /// these options (ar_panel_height_m), so the window shuffle can predict it before the panel is
+  /// made. False when @p owner_key has no stream.
+  bool dialog_options_for(
+    const std::string & owner_key, const QWidget & dialog, const std::string & key,
+    const std::string & name, PanelStreamOptions & options,
+    std::optional<DialogScale> * wanted) const;
+
+  /// The body of add_dialog_stream. @p stack_pose, when given, is the pose the dialog's place in
+  /// its stack asks for (before the pose adjuster); the sideways step is then not applied.
+  bool make_dialog_stream(
+    const std::string & owner_key, QWidget * dialog, const std::string & key,
+    const std::string & name, const seam::Pose * stack_pose);
+
+  /// One window of the stack of a root owner, and who opened it. The key is empty while its
+  /// panel is waiting for the windows behind it.
+  struct ShuffleWindow
+  {
+    std::string key;         ///< Its key in @c streams_; empty until the panel is made.
+    QPointer<QWidget> dialog;
+    std::string parent_key;  ///< The panel whose dialog it is: the root owner or another dialog.
+  };
+
+  /// The root owner of a stack, the pose it has when no dialog is open, and its dialogs in the
+  /// order they opened.
+  struct ShuffleStack
+  {
+    std::string root_key;
+    seam::Pose home;
+    /// The parameters the stack was made with, its direction decided once (a viewer that walks
+    /// round later does not turn a stack that is open).
+    ShuffleParams shuffle;
+    std::vector<ShuffleWindow> dialogs;
+  };
+
+  /// DialogPlacement::InFront: take the dialog into the stack of its root owner and start the
+  /// move of the windows behind it. The dialog's panel is made later by advance_shuffle.
+  bool begin_shuffled_dialog(const std::string & owner_key, QWidget * dialog);
+
+  /// Every tick: forget windows that are gone, hand out the steps that are due, make the panels
+  /// of the dialogs whose windows behind have arrived, and drop stacks that are home again.
+  void advance_shuffle(double now_seconds);
+
+  /// Work out the places of all windows of @p stack from the list of open windows and give each
+  /// window whose place changed one new target: a move that starts from where the panel is, or,
+  /// with @p one_step, the pose at once.
+  void retarget_stack(ShuffleStack & stack, double now_seconds, bool one_step);
+
+  /// The root owner of the stack that @p key belongs to (as owner or as a dialog), or @p key.
+  std::string shuffle_root_of(const std::string & key) const;
+
+  /// Is a dialog waiting for its panel?
+  bool dialog_is_waiting(const QWidget * dialog) const;
+
+  /// A stream that was rebuilt (an outage, a re-join, a resize) stands at the end of its move.
+  void shuffle_on_rebuild(const std::string & key);
+
+  /// The height in metres of the panel of @p key, 0 when it has none.
+  float shuffle_height_m(const std::string & key) const;
 
   /// Call the adjuster for each dialog being fitted whose time has come, and make the streams of
   /// those that are done; drop those that were hidden or destroyed, or whose owner stopped
@@ -1059,6 +1220,14 @@ private:
   DialogSizeAdjuster dialog_size_adjuster_;
   /// The dialog windows being fitted, oldest first; they have no stream yet.
   std::vector<FittingDialog> fitting_dialogs_;
+  /// The stacks of windows (DialogPlacement::InFront), and the moves that are running, by key.
+  std::vector<ShuffleStack> shuffle_stacks_;
+  std::map<std::string, PoseMotion> shuffle_motions_;
+  /// Empty: nobody is told. See set_shuffle_reporter and set_motion_reporter.
+  ShuffleReporter shuffle_reporter_;
+  MotionReporter motion_reporter_;
+  /// Empty: the direction of a stack is ShuffleParams::back_sign. See set_viewer_provider.
+  ViewerProvider viewer_provider_;
   /// Latched so the cap is reported once per crossing rather than once per
   /// refused call, like every other "say it once" diagnostic here.
   bool tombstone_cap_reported_ = false;

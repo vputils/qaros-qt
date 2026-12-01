@@ -499,6 +499,7 @@ struct QarosPanelSender::Core : std::enable_shared_from_this<Core>
   {
     seam::PanelPlacement placement;
     qaros::GuiPanelId id;
+    bool size_unchanged = false;
     {
       const std::lock_guard<std::mutex> lock(mutex);
       place_queued = false;
@@ -508,6 +509,11 @@ struct QarosPanelSender::Core : std::enable_shared_from_this<Core>
       has_wanted = false;
       placement = wanted;
       id = panel_id;
+      // The panel has the size of the description since the create (a new panel is made with it,
+      // a found one is resized to it), and later placements keep it up to date. A size that
+      // equals the last applied one is not sent again, so the pose steps of a motion make no
+      // resize; the runtime is not known to change the size of a panel by itself.
+      size_unchanged = same_panel_size(to_sdk(desc.placement.size), to_sdk(placement.size));
       if (!has_panel || phase.load() == Phase::kFailed) {
         return;
       }
@@ -519,7 +525,8 @@ struct QarosPanelSender::Core : std::enable_shared_from_this<Core>
     if (!posed.Ok()) {
       result.ok = false;
       result.error = detail::failure_text("GuiPanelControl::UpdatePose", posed.GetStatus());
-    } else {
+    } else if (!size_unchanged) {
+      // A pose-only move (the steps of a motion) makes no resize.
       const qaros::Result<void> sized = panels.ChangeSize(id, to_sdk(placement.size));
       if (!sized.Ok()) {
         result.ok = false;

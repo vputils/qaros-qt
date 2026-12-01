@@ -1072,6 +1072,8 @@ QtPanelStreamManager::clear()
   streams_.clear();
   dialog_panels_.clear();
   fitting_dialogs_.clear();
+  shuffle_stacks_.clear();
+  shuffle_motions_.clear();
 }
 
 bool
@@ -1148,8 +1150,47 @@ QtPanelStreamManager::set_panel_pose(const std::string & key, const seam::Pose &
   if (it == streams_.end()) {
     return seam::Result::error(seam::Status::NotFound, "no panel stream for key " + key);
   }
+  if (config_.dialog_placement == DialogPlacement::InFront) {
+    // A root owner that has a stack takes the pose as its home and stands at its level there at
+    // once; a window of a stack that the host places itself gives up the step that runs for it.
+    for (ShuffleStack & stack : shuffle_stacks_) {
+      if (stack.root_key == key) {
+        stack.home = pose;
+        retarget_stack(stack, clock_->now_seconds(), /*one_step=*/true);
+        return seam::Result::success();
+      }
+    }
+    shuffle_motions_.erase(key);
+  }
   it->second->set_pose(pose);
   return seam::Result::success();
+}
+
+bool
+QtPanelStreamManager::panel_pose(const std::string & key, seam::Pose & out) const
+{
+  const auto it = streams_.find(key);
+  if (it == streams_.end()) {
+    return false;
+  }
+  out = it->second->placement().pose;
+  return true;
+}
+
+bool
+QtPanelStreamManager::shuffle_in_progress() const
+{
+  if (!shuffle_motions_.empty()) {
+    return true;
+  }
+  for (const ShuffleStack & stack : shuffle_stacks_) {
+    for (const ShuffleWindow & window : stack.dialogs) {
+      if (window.key.empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 seam::Result
@@ -1228,6 +1269,10 @@ QtPanelStreamManager::tick()
   // a panel is ticked in the batch below like one the sweep made.
   advance_dialog_fits(now);
 
+  // The steps of the windows that are moving come before the captures, like every pose that is
+  // set from outside, and a dialog whose windows behind have arrived gets its panel now.
+  advance_shuffle(now);
+
   std::uint32_t submitted = 0;
   // Parked streams whose hide QarOS refused, found in the walk and dealt with after it: turning
   // one into a notice must not change the map being walked.
@@ -1278,6 +1323,7 @@ QtPanelStreamManager::tick()
     // creation, or after a settled resize): log its full geometry exactly
     // once, the same "diff the diagnostics" idiom the error case below uses.
     if (entry.second->diagnostics().adapter_rebuilds != previous_rebuilds) {
+      shuffle_on_rebuild(entry.first);
       emit_diagnostic(
         seam::DiagnosticSeverity::Info, "panel", entry.second->diagnostics().last_geometry_summary,
         entry.first);
@@ -1610,6 +1656,9 @@ QtPanelStreamManager::promote_owned_dialogs()
       if (dialog_is_fitting(dialog)) {
         continue;  // its panel is made when the fit is over
       }
+      if (dialog_is_waiting(dialog)) {
+        continue;  // its panel is made when the windows behind it have moved back
+      }
       add_dialog_panel(owner_key, dialog);
     }
   }
@@ -1692,40 +1741,74 @@ QtPanelStreamManager::add_dialog_stream(
   const std::string & owner_key, QWidget * dialog, const std::string & key,
   const std::string & name)
 {
+  if (config_.dialog_placement == DialogPlacement::InFront) {
+    return begin_shuffled_dialog(owner_key, dialog);
+  }
+  return make_dialog_stream(owner_key, dialog, key, name, nullptr);
+}
+
+bool
+QtPanelStreamManager::dialog_options_for(
+  const std::string & owner_key, const QWidget & dialog, const std::string & key,
+  const std::string & name, PanelStreamOptions & options,
+  std::optional<DialogScale> * wanted) const
+{
   const auto owner = streams_.find(owner_key);
-  if (owner == streams_.end() || dialog == nullptr) {
+  if (owner == streams_.end()) {
     return false;
   }
 
   // Readability, pacing and input policy come from the owner, so a dialog reads
   // at the same scale and takes AR input the same way as the panel that opened
   // it. Only the identity and the pose are the dialog's own.
-  PanelStreamOptions options = owner->second->options();
+  options = owner->second->options();
   options.display_name = name;
   // A dialog keeps the height of its video and makes room for the frame in its width instead
-  // (PanelStreamOptions::dialog_panel); this holds for the height the pose adjuster is told below
+  // (PanelStreamOptions::dialog_panel); this holds for the height the pose adjuster is told
   // as well as for the panel that is made.
   options.dialog_panel = true;
   // The host may give the dialog a scale of its own instead of its owner's: the capture of the
   // dialog and its place in the room change, the dialog on the desktop does not.
-  std::optional<DialogScale> wanted;
+  std::optional<DialogScale> asked;
   if (dialog_scale_provider_) {
-    const std::optional<DialogScale> scale = dialog_scale_provider_(owner_key, *dialog);
+    const std::optional<DialogScale> scale = dialog_scale_provider_(owner_key, dialog);
     if (scale.has_value() && usable_dialog_scale(*scale)) {
-      wanted = scale;
+      asked = scale;
       options.meters_per_logical_px = scale->meters_per_logical_px;
       options.render_scale = scale->render_scale;
     }
   }
   // A slot that is shown again (parked or retired) has a stream already. The answer is given to
-  // it below; without an answer it keeps its own scale, which is then what the pose and the step
-  // are worked out with, not the scale of the owner.
+  // it by the caller; without an answer it keeps its own scale, which is then what the pose and
+  // the step are worked out with, not the scale of the owner.
   const auto slot = streams_.find(key);
-  const bool revived = slot != streams_.end();
-  if (revived && !wanted.has_value()) {
+  if (slot != streams_.end() && !asked.has_value()) {
     options.meters_per_logical_px = slot->second->options().meters_per_logical_px;
     options.render_scale = slot->second->options().render_scale;
   }
+  options.placement = owner->second->placement();
+  if (wanted != nullptr) {
+    *wanted = asked;
+  }
+  return true;
+}
+
+bool
+QtPanelStreamManager::make_dialog_stream(
+  const std::string & owner_key, QWidget * dialog, const std::string & key,
+  const std::string & name, const seam::Pose * stack_pose)
+{
+  const auto owner = streams_.find(owner_key);
+  if (owner == streams_.end() || dialog == nullptr) {
+    return false;
+  }
+
+  PanelStreamOptions options;
+  std::optional<DialogScale> wanted;
+  if (!dialog_options_for(owner_key, *dialog, key, name, options, &wanted)) {
+    return false;
+  }
+  const bool revived = streams_.find(key) != streams_.end();
 
   // Beside the owner, never on top of it: no call asks QarOS where the operator is
   // looking (the viewer's pose comes only with a render sender), so the best available
@@ -1736,10 +1819,14 @@ QtPanelStreamManager::add_dialog_stream(
       ++sibling_index;
     }
   }
-  options.placement = owner->second->placement();
-  options.placement.pose.position.x += static_cast<float>(
-    dialog_offset_for(owner->second->options(), options, config_.dialog_panel_offset_m) *
-    static_cast<double>(sibling_index + 1));
+  if (stack_pose != nullptr) {
+    // In front of the owner: the place the stack gives this window, not a step to the side.
+    options.placement.pose = *stack_pose;
+  } else {
+    options.placement.pose.position.x += static_cast<float>(
+      dialog_offset_for(owner->second->options(), options, config_.dialog_panel_offset_m) *
+      static_cast<double>(sibling_index + 1));
+  }
   if (dialog_pose_adjuster_) {
     // The host may move the pose (to keep the panel off the floor, say), and for that it needs
     // the physical height this library will give the panel: the height of the dialog's video,
@@ -1782,6 +1869,375 @@ QtPanelStreamManager::add_dialog_stream(
     }
   }
   return true;
+}
+
+// --- the window shuffle (DialogPlacement::InFront) -----------------------------------------
+
+namespace
+{
+
+bool
+same_pose(const seam::Pose & a, const seam::Pose & b)
+{
+  constexpr float kEps = 1e-6f;
+  return std::fabs(a.position.x - b.position.x) <= kEps &&
+         std::fabs(a.position.y - b.position.y) <= kEps &&
+         std::fabs(a.position.z - b.position.z) <= kEps &&
+         std::fabs(a.orientation.x - b.orientation.x) <= kEps &&
+         std::fabs(a.orientation.y - b.orientation.y) <= kEps &&
+         std::fabs(a.orientation.z - b.orientation.z) <= kEps &&
+         std::fabs(a.orientation.w - b.orientation.w) <= kEps;
+}
+
+}  // namespace
+
+std::string
+QtPanelStreamManager::shuffle_root_of(const std::string & key) const
+{
+  for (const ShuffleStack & stack : shuffle_stacks_) {
+    for (const ShuffleWindow & window : stack.dialogs) {
+      if (!window.key.empty() && window.key == key) {
+        return stack.root_key;
+      }
+    }
+  }
+  return key;
+}
+
+bool
+QtPanelStreamManager::dialog_is_waiting(const QWidget * dialog) const
+{
+  for (const ShuffleStack & stack : shuffle_stacks_) {
+    for (const ShuffleWindow & window : stack.dialogs) {
+      if (window.key.empty() && window.dialog.data() == dialog) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+float
+QtPanelStreamManager::shuffle_height_m(const std::string & key) const
+{
+  const auto it = streams_.find(key);
+  if (it == streams_.end() || it->second->widget() == nullptr) {
+    return 0.0f;
+  }
+  return ar_panel_height_m(*it->second->widget(), it->second->options());
+}
+
+bool
+QtPanelStreamManager::begin_shuffled_dialog(const std::string & owner_key, QWidget * dialog)
+{
+  const std::string root_key = shuffle_root_of(owner_key);
+  const auto root = streams_.find(root_key);
+  if (root == streams_.end() || dialog == nullptr) {
+    return false;
+  }
+  ShuffleStack * stack = nullptr;
+  for (ShuffleStack & existing : shuffle_stacks_) {
+    if (existing.root_key == root_key) {
+      stack = &existing;
+      break;
+    }
+  }
+  if (stack == nullptr) {
+    ShuffleStack made;
+    made.root_key = root_key;
+    made.home = root->second->placement().pose;
+    // The direction is decided here, once: along the owner's normal, away from the viewer.
+    made.shuffle = config_.shuffle;
+    seam::Vector3 viewer{};
+    if (viewer_provider_ && viewer_provider_(made.home.position, viewer)) {
+      made.shuffle.viewer = viewer;
+    }
+    made.shuffle.back_sign = effective_back_sign(made.home, made.shuffle);
+    made.shuffle.viewer.reset();
+    made.shuffle.flip = false;
+    shuffle_stacks_.push_back(std::move(made));
+    stack = &shuffle_stacks_.back();
+  }
+  ShuffleWindow window;
+  window.dialog = dialog;
+  window.parent_key = owner_key;
+  stack->dialogs.push_back(std::move(window));
+  retarget_stack(*stack, clock_->now_seconds(), /*one_step=*/false);
+  return true;
+}
+
+void
+QtPanelStreamManager::retarget_stack(ShuffleStack & stack, double now_seconds, bool one_step)
+{
+  // The open windows, the owner first: those that have a panel carry its key and its height, the
+  // dialogs that wait for theirs carry an empty key and the height their panel will have (0 when
+  // it cannot be told). The height is worked out with the options and the key that the panel is
+  // made with, so that the host's pose adjuster gives the dialog the pose it will really get
+  // and the windows behind it reach their final place in this one move.
+  std::vector<StackWindow> windows;
+  windows.push_back(StackWindow{stack.root_key, shuffle_height_m(stack.root_key)});
+  std::vector<bool> known{true};
+  for (const ShuffleWindow & window : stack.dialogs) {
+    float height = 0.0f;
+    bool has_height = !window.key.empty();
+    if (has_height) {
+      height = shuffle_height_m(window.key);
+    } else if ((dialog_pose_adjuster_ || shuffle_reporter_) && !window.dialog.isNull()) {
+      PanelStreamOptions options;
+      const QWidget & dialog = *window.dialog.data();
+      const std::string name = dialog_name(dialog);
+      if (dialog_options_for(
+          window.parent_key, dialog, unique_key("dialog:" + name), name, options, nullptr))
+      {
+        height = ar_panel_height_m(dialog, options);
+        has_height = height > 0.0f;
+      }
+    }
+    windows.push_back(StackWindow{window.key, height});
+    known.push_back(has_height);
+  }
+  const std::vector<seam::Pose> places = stack_targets(stack.home, windows, stack.shuffle);
+
+  // The host moves the dialogs (the ground rule raises one that would hang below the floor) and
+  // not the owner; the windows behind a window that was raised follow it, so that their top
+  // edges keep their distance above it.
+  std::vector<seam::Pose> placed = places;
+  if (dialog_pose_adjuster_) {
+    for (std::size_t i = 1; i < windows.size(); ++i) {
+      const bool made =
+        !windows[i].key.empty() && streams_.find(windows[i].key) != streams_.end();
+      if (made || (windows[i].key.empty() && known[i])) {
+        placed[i] = dialog_pose_adjuster_(places[i], windows[i].height_m);
+      }
+    }
+  }
+  const std::vector<seam::Pose> targets = keep_title_bars_in_view(places, placed, stack.shuffle);
+
+  for (std::size_t i = 0; i < windows.size(); ++i) {
+    const std::string & key = windows[i].key;
+    if (key.empty()) {
+      continue;  // no panel yet: it is made at its place
+    }
+    const auto it = streams_.find(key);
+    if (it == streams_.end()) {
+      continue;
+    }
+    const seam::Pose target = targets[i];
+    const seam::Pose here = it->second->placement().pose;
+    const auto moving = shuffle_motions_.find(key);
+    if (moving != shuffle_motions_.end() && !one_step && !moving->second.done() &&
+      same_pose(moving->second.target(), target))
+    {
+      continue;  // already on its way there
+    }
+    if (same_pose(here, target)) {
+      // Already there; a move that has not made its first step yet is not needed any more.
+      if (moving != shuffle_motions_.end()) {
+        shuffle_motions_.erase(moving);
+      }
+      continue;
+    }
+    if (shuffle_reporter_) {
+      ShuffleEvent event;
+      event.owner_key = stack.root_key;
+      event.window_key = key;
+      event.level = stack_level(i, windows.size(), stack.shuffle);
+      event.from = here;
+      event.to = target;
+      event.sign = stack.shuffle.back_sign;
+      event.height_m = static_cast<double>(windows[i].height_m);
+      if (i + 1 < windows.size() && known[i + 1]) {
+        event.front_top_y = static_cast<double>(targets[i + 1].position.y);
+        event.front_height_m = static_cast<double>(windows[i + 1].height_m);
+      }
+      shuffle_reporter_(event);
+    }
+    if (one_step) {
+      // A rebuilt panel, or a pose the host gave: no motion, the pose at once.
+      shuffle_motions_.erase(key);
+      it->second->set_pose(target);
+      continue;
+    }
+    // A panel that is moving turns to the new target from where it is.
+    shuffle_motions_[key].start(here, target, now_seconds, config_.motion);
+  }
+}
+
+void
+QtPanelStreamManager::shuffle_on_rebuild(const std::string & key)
+{
+  const auto moving = shuffle_motions_.find(key);
+  if (moving == shuffle_motions_.end()) {
+    return;
+  }
+  const seam::Pose target = moving->second.target();
+  shuffle_motions_.erase(moving);
+  const auto it = streams_.find(key);
+  if (it != streams_.end()) {
+    it->second->set_pose(target);
+  }
+}
+
+void
+QtPanelStreamManager::advance_shuffle(double now_seconds)
+{
+  if (config_.dialog_placement != DialogPlacement::InFront) {
+    return;
+  }
+  // Windows that are gone leave their stack, and the ones behind them come forward. A dialog
+  // panel leaves with the retirement of its stream, which can come from any close path, so the
+  // list of dialog panels is the truth; a dialog that waits leaves when it is hidden or
+  // destroyed, or when the window that opened it has no panel any more.
+  for (std::size_t s = 0; s < shuffle_stacks_.size();) {
+    ShuffleStack & stack = shuffle_stacks_[s];
+    if (!key_is_live(stack.root_key)) {
+      shuffle_motions_.erase(stack.root_key);
+      for (const ShuffleWindow & window : stack.dialogs) {
+        shuffle_motions_.erase(window.key);
+      }
+      shuffle_stacks_.erase(shuffle_stacks_.begin() + static_cast<std::ptrdiff_t>(s));
+      continue;
+    }
+    bool changed = false;
+    for (std::size_t w = 0; w < stack.dialogs.size();) {
+      const ShuffleWindow & window = stack.dialogs[w];
+      bool gone = false;
+      if (window.key.empty()) {
+        gone = window.dialog.isNull() || !window.dialog->isVisible() ||
+          !key_is_live(window.parent_key);
+      } else {
+        gone = std::none_of(
+          dialog_panels_.begin(), dialog_panels_.end(),
+          [&window](const DialogPanel & panel) { return panel.key == window.key; });
+      }
+      if (gone) {
+        shuffle_motions_.erase(window.key);
+        stack.dialogs.erase(stack.dialogs.begin() + static_cast<std::ptrdiff_t>(w));
+        changed = true;
+      } else {
+        ++w;
+      }
+    }
+    if (changed) {
+      retarget_stack(stack, now_seconds, /*one_step=*/false);
+    }
+    ++s;
+  }
+
+  // The steps that are due.
+  for (auto it = shuffle_motions_.begin(); it != shuffle_motions_.end();) {
+    const auto stream = streams_.find(it->first);
+    if (stream == streams_.end()) {
+      it = shuffle_motions_.erase(it);
+      continue;
+    }
+    seam::Pose step;
+    if (it->second.due(now_seconds, step)) {
+      stream->second->set_pose(step);
+    }
+    if (it->second.done()) {
+      if (motion_reporter_) {
+        MotionEvent event;
+        event.key = it->first;
+        event.steps = it->second.steps_sent();
+        event.ms = (now_seconds - it->second.started_at()) * 1000.0;
+        event.mode = it->second.mode();
+        motion_reporter_(event);
+      }
+      it = shuffle_motions_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // The panels of dialogs that wait: when no window of their stack is still on its way, each is
+  // made at its place, in the order the dialogs opened.
+  for (std::size_t s = 0; s < shuffle_stacks_.size(); ++s) {
+    for (std::size_t w = 0; w < shuffle_stacks_[s].dialogs.size();) {
+      ShuffleStack & stack = shuffle_stacks_[s];
+      if (!stack.dialogs[w].key.empty()) {
+        ++w;
+        continue;
+      }
+      const bool arriving = shuffle_motions_.find(stack.root_key) != shuffle_motions_.end() ||
+        std::any_of(
+        stack.dialogs.begin(), stack.dialogs.end(), [this](const ShuffleWindow & other) {
+          return !other.key.empty() &&
+          shuffle_motions_.find(other.key) != shuffle_motions_.end();
+        });
+      if (arriving) {
+        break;
+      }
+      QWidget * const dialog = stack.dialogs[w].dialog.data();
+      const std::string parent_key = stack.dialogs[w].parent_key;
+      const std::string name = dialog_name(*dialog);
+      const std::string key = unique_key("dialog:" + name);
+      std::vector<StackWindow> windows;
+      windows.push_back(StackWindow{stack.root_key, 0.0f});
+      for (const ShuffleWindow & other : stack.dialogs) {
+        windows.push_back(StackWindow{other.key, 0.0f});
+      }
+      const std::vector<seam::Pose> places = stack_targets(stack.home, windows, stack.shuffle);
+      const seam::Pose place = places[w + 1];
+      const seam::Pose home = stack.home;
+      const std::string root_key = stack.root_key;
+      const int level = stack_level(w + 1, windows.size(), stack.shuffle);
+      const bool made = make_dialog_stream(parent_key, dialog, key, name, &place);
+      // The panel was made (or refused) by code that runs widget code and the pose adjuster:
+      // look at the stack again before touching it.
+      if (s >= shuffle_stacks_.size() || shuffle_stacks_[s].root_key != root_key ||
+        w >= shuffle_stacks_[s].dialogs.size() ||
+        shuffle_stacks_[s].dialogs[w].dialog.data() != dialog)
+      {
+        return;
+      }
+      ShuffleStack & again = shuffle_stacks_[s];
+      if (!made) {
+        again.dialogs.erase(again.dialogs.begin() + static_cast<std::ptrdiff_t>(w));
+        retarget_stack(again, now_seconds, /*one_step=*/false);
+        continue;
+      }
+      again.dialogs[w].key = key;
+      if (shuffle_reporter_) {
+        ShuffleEvent event;
+        event.owner_key = root_key;
+        event.window_key = key;
+        event.level = level;
+        event.from = home;
+        const auto made_stream = streams_.find(key);
+        event.to = made_stream != streams_.end() ? made_stream->second->placement().pose : place;
+        event.sign = again.shuffle.back_sign;
+        event.height_m = static_cast<double>(shuffle_height_m(key));
+        if (w + 1 < again.dialogs.size() && !again.dialogs[w + 1].key.empty()) {
+          const std::string & front_key = again.dialogs[w + 1].key;
+          seam::Pose front_pose;
+          if (panel_pose(front_key, front_pose)) {
+            event.front_top_y = static_cast<double>(front_pose.position.y);
+            event.front_height_m = static_cast<double>(shuffle_height_m(front_key));
+          }
+        }
+        shuffle_reporter_(event);
+      }
+      // The host may have raised the panel (the ground rule): the windows behind it follow, so
+      // that their title bars stay above it.
+      if (s < shuffle_stacks_.size() && shuffle_stacks_[s].root_key == root_key) {
+        retarget_stack(shuffle_stacks_[s], now_seconds, /*one_step=*/false);
+      }
+      ++w;
+    }
+  }
+
+  // A stack without dialogs whose owner is home again is done with.
+  for (std::size_t s = 0; s < shuffle_stacks_.size();) {
+    const ShuffleStack & stack = shuffle_stacks_[s];
+    if (stack.dialogs.empty() &&
+      shuffle_motions_.find(stack.root_key) == shuffle_motions_.end())
+    {
+      shuffle_stacks_.erase(shuffle_stacks_.begin() + static_cast<std::ptrdiff_t>(s));
+    } else {
+      ++s;
+    }
+  }
 }
 
 bool

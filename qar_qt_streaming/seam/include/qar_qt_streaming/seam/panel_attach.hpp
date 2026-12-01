@@ -70,11 +70,16 @@ struct PanelAttachDecision
   /// Reattached: `qar_gui_panels_change_size` (the pose is updated whenever the kind is
   /// Reattached).
   bool change_size = false;
-  /// Reattached: the panel was HIDDEN or MINIMIZED; `qar_gui_panels_set_state(VISIBLE)`.
+  /// Reattached: the panel was HIDDEN or MINIMIZED; `qar_gui_panels_set_state(VISIBLE)`. Never set
+  /// when the panel is wanted hidden.
   bool show = false;
+  /// Reattached: the panel is wanted hidden and is VISIBLE; `qar_gui_panels_set_state(HIDDEN)`,
+  /// before its content is replaced. Only set when the panel is wanted hidden.
+  bool hide = false;
   /// Reattached: the panel is VISIBLE and its content is replaced. A browser panel is hidden
   /// before its page is changed and shown again after it, so that the page switch happens on a
-  /// panel that is not drawn. A stream panel does not use it.
+  /// panel that is not drawn. A stream panel does not use it. Never set when the panel is wanted
+  /// hidden: @ref hide covers that case and nothing shows the panel again.
   bool hide_before_swap = false;
   /// RetryWithSuffix: "-v2" for a panel of the other content type, "-r1" .. "-r8" for a closed
   /// one (the number is @c retries_done + 1). Empty otherwise.
@@ -92,7 +97,12 @@ struct PanelAttachDecision
 /// CLOSED panel is not reused: the repeats walk "-r1" .. "-r8" (kMaxClosedPanelRetries) until a
 /// name is not CLOSED, and only a name still CLOSED after the last gives Refused. A found panel
 /// that is VISIBLE, has the wanted content and the wanted size needs nothing: Created.
-PanelAttachDecision decide_panel_attach(const PanelProbe & probe, unsigned retries_done);
+///
+/// @p wanted_hidden says the adapter wants the panel hidden (it starts hidden). Such a panel is
+/// never shown: a found panel that is VISIBLE gets @ref PanelAttachDecision::hide, and one that is
+/// HIDDEN or MINIMIZED with the wanted content and size needs nothing.
+PanelAttachDecision decide_panel_attach(
+  const PanelProbe & probe, unsigned retries_done, bool wanted_hidden = false);
 
 /// @brief What to change in the visible-to list of a panel to bring it to a wanted list.
 struct VisibleToPlan
