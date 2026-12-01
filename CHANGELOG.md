@@ -26,6 +26,9 @@ written and how a version is released is in [AGENTS.md](AGENTS.md).
 - `WidgetTwinBinder` keeps a second widget tree showing the state of the first and carries the input of the second out on the first ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
 - `set_dialog_scale_provider()` and `set_dialog_scale_reporter()` of the manager let a host give the panel of a dialog a scale of its own and learn what the panel got; the bounds `kMaxMetersPerLogicalPx`, `kMinRenderScale` and `kMaxRenderScale` and `scale_within_limits()` go with them ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
 - `IPanelSender::ensure_input()` is called by the stream for a kept panel that is shown again, so that it takes AR input again, and `ReplacedPanelFate::Revived` with the flag `revived` appears in the report of a size change ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
+- `QtPanelStreamingConfig` has `dialog_placement`, `shuffle` and `motion`: with `DialogPlacement::InFront` a dialog stands where its owner stood and the owner, and every window behind the front one, steps back along its normal and up, and all return when the dialogs close; `ShuffleParams` sets the distances and `MotionMode` chooses one update or five ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
+- `stack_targets` and `keep_title_bars_in_view` of `dialog_shuffle.hpp` work out the pose of every window of a stack from the list of windows, and `PoseMotion` makes the steps of a move ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
+- `QtPanelStreamManager` has `set_viewer_provider`, `set_shuffle_reporter` and `set_motion_reporter`, so that a host can push a stack away from a head and log each placement ([#8](https://github.com/Quaternar/qaros-qt/pull/8)).
 
 ### Enhancements
 

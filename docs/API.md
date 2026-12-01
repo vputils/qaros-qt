@@ -59,6 +59,8 @@ Every public header of the library. The sections below describe the types.
 | `offscreen_panel.hpp` | `show_offscreen`, `is_offscreen_panel`, `parse_offscreen_size`, `OffscreenSizeChoice`, `clamp_offscreen_side` |
 | `offscreen_popup_guard.hpp` | `install_offscreen_popup_guard`, `offscreen_popup_guard_installed`, `offscreen_popup_guard_stats`, `popup_owner_widget`, `is_owned_by_offscreen_panel`, `is_offscreen_popup`, `active_popup_widget`, `close_offscreen_popups`, `remove_offscreen_popup_guard` |
 | `panel_close_mode.hpp` | `PanelCloseMode`, `PanelCloseModeChoice`, `parse_panel_close_mode`, `kPanelCloseModeEnv` |
+| `dialog_shuffle.hpp` | `DialogPlacement`, `ShuffleParams`, `StackWindow`, `stack_level`, `back_direction`, `effective_back_sign`, `stack_targets`, `keep_title_bars_in_view` |
+| `pose_motion.hpp` | `MotionMode`, `PoseMotion`, `lerp_pose` |
 | `panel_tombstone.hpp` | `PanelTombstoneText`, `PanelTombstoneStyle`, `make_panel_tombstone_widget`, `tombstone_body_font_px`, `tombstone_is_clipped` |
 | `scroll_census.hpp` | `ScrollCensus`, `ScrollAreaCensus`, `take_scroll_census`, `describe_scroll_census`, `kScrollsByDesignProperty` |
 | `frame_luminance.hpp` | `FrameBrightness`, `mean_luminance`, `frame_brightness`, `kBrightnessNotMeasured`, `kBrightnessTopFraction`, `kLuminanceSampleStep` |
@@ -118,6 +120,7 @@ config.pointer_state.double_click_distance_px = 5.0;
 | `set_close_mode(mode)` | changes what the Qt-side closes that follow do |
 | `ar_panel_height_m(widget, options)` | the height in metres that the panel of a widget gets, for a host that places the panel before it exists |
 | `set_dialog_size_adjuster(adjuster)`, `set_dialog_pose_adjuster(adjuster)` | the fit of a dialog before it gets a panel, and the change of the pose of its panel |
+| `set_viewer_provider(provider)`, `set_shuffle_reporter(reporter)`, `set_motion_reporter(reporter)` | the position of the head that a stack of windows is pushed away from, and the reports of each placement and each motion of a stack; used with `DialogPlacement::InFront` |
 | `request_scroll_census(key, reason)` | one more census of the scroll areas of the widget of a panel, at the next frame it sends |
 | `set_panel_region_source(key, region, source)`, `clear_panel_region_sources(key)` | video over a region of the widget of a panel |
 | `dismiss_owned_dialogs(key)` | closes every dialog that the widget tree of the panel owns, innermost first; returns how many |
